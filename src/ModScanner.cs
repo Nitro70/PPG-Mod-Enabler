@@ -46,10 +46,11 @@ namespace PPGModEnabler
         public const string SwitchedOffSuffix = ".switched-off-by-ppg-mod-enabler";
 
         // The worm appeared on 21 September 2026 (evening, European time). Anything written from the start
-        // of that day (UTC) could have been touched by it.
+        // of that day (UTC) could have been touched by it. This was SUSPICIOUS in 1.0.0; every mod installed since then
+        // has such a date, so on its own it now only means CHECK.
         public static readonly DateTime WormStartUtc = new DateTime(2026, 9, 21, 0, 0, 0, DateTimeKind.Utc);
 
-        private static readonly string[] ProgramExtensions =
+        public static readonly string[] ProgramExtensions =
             { ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".scr", ".com", ".msi", ".hta", ".lnk", ".reg" };
 
         private sealed class Rule
@@ -243,7 +244,7 @@ namespace PPGModEnabler
             bool isMeta = info.Name.Equals(MetaFile, StringComparison.OrdinalIgnoreCase)
                 || info.Name.Equals(MetaFile + SwitchedOffSuffix, StringComparison.OrdinalIgnoreCase);
             if (!isMeta && info.LastWriteTimeUtc >= WormStartUtc)
-                report.Flag(Risk.Suspicious, "has files changed on or after 21 Sept 2026, when the worm spread");
+                report.Flag(Risk.Check, "has files changed on or after 21 Sept 2026, when the worm spread (also true for any mod you installed since)");
 
             if (ProgramExtensions.Contains(ext))
                 report.Flag(Risk.Suspicious, "contains a program or script file (" + ext + ")");
@@ -289,7 +290,7 @@ namespace PPGModEnabler
             }
         }
 
-        private static IEnumerable<string> ListedScripts(string json)
+        public static IEnumerable<string> ListedScripts(string json)
         {
             Match list = JsonScripts.Match(json);
             if (!list.Success)

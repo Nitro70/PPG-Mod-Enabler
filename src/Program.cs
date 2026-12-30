@@ -12,6 +12,10 @@ namespace PPGModEnabler
         [STAThread]
         private static int Main(string[] args)
         {
+            // Started by the in-game loader: no menu, no log, only one result line per mod.
+            if (args.Contains("--build-mods"))
+                return App.BuildForGame(args);
+
             Ui.Init();
             try
             {
@@ -32,9 +36,29 @@ namespace PPGModEnabler
 
     internal static class App
     {
-        private const string SupportedBuild = "25467926";
+        private static readonly Dictionary<string, string> TestedBuilds = new Dictionary<string, string>
+        {
+            ["27681857"] = "version 1.28.81",
+            ["25467926"] = "the safe-mode build of 22 Sept 2026",
+        };
 
         private static string backupRoot = Backup.DefaultRoot;
+
+        public static int BuildForGame(string[] args)
+        {
+            try
+            {
+                int at = Array.IndexOf(args, "--game");
+                if (at < 0 || at + 1 >= args.Length || !GameLocator.IsGameDir(args[at + 1]))
+                    throw new ArgumentException("--build-mods needs --game <folder>");
+                return ModBuild.RunForGame(GameLocator.Describe(args[at + 1], "none"));
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(ex);
+                return 1;
+            }
+        }
 
         public static int Run(string[] args)
         {
@@ -58,7 +82,7 @@ namespace PPGModEnabler
             }
 
             Ui.Title("PPG Mod Enabler " + AssemblyPatcher.PatchVersion);
-            Ui.Line("Switches C# mods back on in People Playground's safe-mode build (Sept 22 2026).");
+            Ui.Line("Switches C# mods back on in People Playground (version 1.28.81 and the Sept 2026 safe-mode build).");
             Ui.Line("It never deletes mods. It makes a checked backup before it changes anything.");
             Ui.Line();
 
@@ -72,7 +96,7 @@ namespace PPGModEnabler
             }
 
             Ui.Line("Game folder:       " + game.GameDir);
-            Ui.Line("Steam build:       " + (game.BuildId ?? "unknown") + (game.BuildId == SupportedBuild ? " (the one this tool was made for)" : ""));
+            Ui.Line("Steam build:       " + (game.BuildId ?? "unknown") + (game.BuildId != null && TestedBuilds.TryGetValue(game.BuildId, out string build) ? " (" + build + ", tested with this tool)" : ""));
             Ui.Line("Workshop folder:   " + (game.WorkshopDir ?? "none found"));
             Ui.Line("Backups go to:     " + backupRoot);
 
@@ -86,9 +110,10 @@ namespace PPGModEnabler
                 Ui.Line("  1) Switch mods on (backs up and checks your mods first)");
                 Ui.Line("  2) Only check my mods for suspicious code (changes nothing)");
                 Ui.Line("  3) Undo: put the original game file back");
-                Ui.Line("  4) Quit");
-                string choice = Ui.Ask("Type 1, 2, 3 or 4 and press Enter: ");
-                action = choice == "1" ? "enable" : choice == "2" ? "scan" : choice == "3" ? "undo" : "quit";
+                Ui.Line("  4) Compile my mods now and review the blocked ones");
+                Ui.Line("  5) Quit");
+                string choice = Ui.Ask("Type 1, 2, 3, 4 or 5 and press Enter: ");
+                action = choice == "1" ? "enable" : choice == "2" ? "scan" : choice == "3" ? "undo" : choice == "4" ? "review" : "quit";
             }
 
             int code;
@@ -97,6 +122,7 @@ namespace PPGModEnabler
                 case "enable": code = Enable(game, state); break;
                 case "scan": code = ScanOnly(game); break;
                 case "undo": code = Undo(game, state); break;
+                case "review": code = Review(game, state); break;
                 default: Ui.Line("Nothing was changed."); code = 0; break;
             }
             SaveLog();
@@ -140,6 +166,9 @@ namespace PPGModEnabler
         {
             switch (state.State)
             {
+                case BuildState.Patched when state.NeedsRuntime:
+                    Ui.Good("Mods are already switched on in this game. Refreshing this tool's own files and checking your mods.");
+                    return Refresh(game);
                 case BuildState.Patched:
                     Ui.Good("Mods are already switched on in this game. Nothing to patch.");
                     if (Ui.YesNo("Check your mods for suspicious code anyway?", false))
@@ -161,7 +190,7 @@ namespace PPGModEnabler
 
             if (!state.KnownFile)
             {
-                Ui.Warn("This game file is not the exact one this tool was tested on (build " + SupportedBuild + "),");
+                Ui.Warn("This game file is not the exact one this tool was tested on (" + string.Join(", ", TestedBuilds.Select(b => b.Value)) + "),");
                 Ui.Warn("although its mod code looks the same. It is probably a newer game update.");
                 if (!Ui.YesNo("Patch it anyway?", false))
                 {
@@ -173,8 +202,17 @@ namespace PPGModEnabler
             Ui.Warn("Before you continue:");
             Ui.Line("Mods are small programs. Once they are switched on, any mod you load can do anything on");
             Ui.Line("this PC that you can do. That is how the September 2026 worm spread. This tool backs up");
-            Ui.Line("your mods, points out mods that look risky, and leaves the game's own suspicious-code check");
-            Ui.Line("switched on, but it cannot promise that a mod is safe. Only load mods you trust.");
+            Ui.Line("your mods and points out mods that look risky, but it cannot promise that a mod is safe.");
+            Ui.Line("Only load mods you trust.");
+            if (state.State == BuildState.Disconnected)
+            {
+                Ui.Line("This game version no longer has a suspicious-code check of its own. This tool does that check");
+                Ui.Line("instead: a mod that looks risky stays blocked until you allow it.");
+            }
+            else
+            {
+                Ui.Line("The game's own suspicious-code check stays switched on.");
+            }
             Ui.Line();
             if (!Ui.YesNo("Continue?", false))
             {
@@ -185,16 +223,19 @@ namespace PPGModEnabler
             if (!WaitForGameClosed())
                 return 4;
 
+            bool newLoader = state.State == BuildState.Disconnected;
+            int steps = newLoader ? 5 : 4;
+
             // Step 1: backup.
             Ui.Line();
-            Ui.Title("Step 1 of 4: backing up your mods");
+            Ui.Title("Step 1 of " + steps + ": backing up your mods");
             BackupResult backup = MakeBackup(game);
             if (backup == null)
                 return 5;
 
             // Step 2: scan.
             Ui.Line();
-            Ui.Title("Step 2 of 4: checking your mods");
+            Ui.Title("Step 2 of " + steps + ": checking your mods");
             var problems = new List<string>();
             List<ModReport> local = ModScanner.ScanRoot(game.ModsDir, "Mods", problems);
             List<ModReport> workshop = ModScanner.ScanRoot(game.WorkshopDir, "Workshop", problems);
@@ -234,27 +275,134 @@ namespace PPGModEnabler
 
             // Step 3: optional copy of Workshop mods into the Mods folder.
             Ui.Line();
-            Ui.Title("Step 3 of 4: Workshop mods");
+            Ui.Title("Step 3 of " + steps + ": Workshop mods");
             OfferWorkshopImport(game, workshop, local);
 
             // Step 4: patch.
             Ui.Line();
-            Ui.Title("Step 4 of 4: switching the mod loader back on");
+            Ui.Title("Step 4 of " + steps + ": switching the mod loader back on");
             if (!WaitForGameClosed())
                 return 4;
             if (!PatchGame(game))
                 return 6;
 
+            if (newLoader)
+            {
+                Ui.Line();
+                Ui.Title("Step 5 of " + steps + ": compiling your mods");
+                BuildAndReview(game);
+            }
+
             Ui.Line();
             Ui.Good("Done. Mods are switched on.");
-            Ui.Line("Start the game. Mods compile when the game starts (the first start can take a while).");
+            Ui.Line("Start the game. New and changed mods compile when the game starts.");
             Ui.Line("Open the Mods menu to switch single mods on or off, then load a map.");
-            Ui.Line("If the game itself marks a mod as suspicious, think twice before pressing Accept risk.");
+            if (newLoader)
+                Ui.Line("Mods marked BLOCKED there can be allowed with option 4 of this tool.");
+            else
+                Ui.Line("If the game itself marks a mod as suspicious, think twice before pressing Accept risk.");
             Ui.Line();
             Ui.Line("To undo: run this tool again and pick 3, or in Steam: right-click People Playground >");
             Ui.Line("Properties > Installed Files > Verify integrity of game files.");
             Ui.Line("A Steam update of the game also undoes it; run this tool again afterwards if you want.");
             return 0;
+        }
+
+        // ---------- mods on the new loader (1.28.81 and later) ----------
+
+        private static int Refresh(GameInfo game)
+        {
+            if (!WaitForGameClosed())
+                return 4;
+            try
+            {
+                InstallSupportFiles(game, File.ReadAllBytes(game.AssemblyPath));
+            }
+            catch (Exception ex)
+            {
+                Ui.Bad("Could not refresh the mod loader files: " + ex.Message);
+                return 6;
+            }
+            BuildAndReview(game);
+            return 0;
+        }
+
+        private static int Review(GameInfo game, Inspection state)
+        {
+            if (state.State != BuildState.Patched || !state.NeedsRuntime)
+            {
+                Ui.Line("This only works after mods were switched on with option 1, in game version 1.28.81 or later.");
+                return 0;
+            }
+            return Refresh(game);
+        }
+
+        /// <summary>Compiles every mod the way the game will, shows the result, and asks about each blocked mod.</summary>
+        private static void BuildAndReview(GameInfo game)
+        {
+            Ui.Line("Checking and compiling. Nothing in the mods is run.");
+            List<BuiltMod> mods = ModBuild.BuildAll(game, name => Ui.Dim("  " + name + " ..."));
+            Ui.Line();
+            foreach (BuiltMod mod in mods.Where(m => m.Status == BuildStatus.Ok))
+                Ui.Good("  [READY] " + mod.Name + (mod.Reasons.Count > 0 ? " (looks risky, allowed by you)" : ""));
+            foreach (BuiltMod mod in mods.Where(m => m.Status == BuildStatus.Error))
+            {
+                Ui.Bad("  [ERROR] " + mod.Name);
+                Ui.Line("        " + mod.Message);
+            }
+            if (mods.Count == 0)
+                Ui.Line("There are no mods in your Mods folder.");
+
+            foreach (BuiltMod mod in mods.Where(m => m.Status == BuildStatus.Blocked))
+            {
+                Ui.Line();
+                Ui.Warn("  [BLOCKED] " + mod.Name);
+                foreach (string reason in mod.Reasons)
+                    Ui.Line("        - " + reason);
+                Ui.Line("        folder: " + mod.Folder);
+                if (Ui.YesNo("Allow this mod to run? Only say yes if you trust its author", false))
+                {
+                    ModBuild.Approve(game, mod);
+                    Ui.Line("  Allowed. If its code changes, you will be asked again.");
+                }
+                else
+                {
+                    Ui.Line("  Stays blocked.");
+                }
+            }
+        }
+
+        private static string RuntimePath(GameInfo game) => Path.Combine(game.ManagedDir, ModCompiler.RuntimeName + ".dll");
+
+        /// <summary>Puts the in-game loader and a copy of this tool (the game starts it to compile mods) in the game folder.</summary>
+        private static void InstallSupportFiles(GameInfo game, byte[] patchedGame)
+        {
+            byte[] runtime = ModCompiler.CompileRuntime(patchedGame, game.ManagedDir);
+            Directory.CreateDirectory(ModBuild.HomeDir(game));
+            string self = typeof(App).Assembly.Location;
+            string copy = ModBuild.ToolPath(game);
+            if (!string.Equals(Path.GetFullPath(self), Path.GetFullPath(copy), StringComparison.OrdinalIgnoreCase))
+                WriteVerified(copy, File.ReadAllBytes(self));
+            WriteVerified(RuntimePath(game), runtime);
+        }
+
+        /// <summary>Removes what InstallSupportFiles and the mod build made. The list of allowed mods stays.</summary>
+        private static void RemoveSupportFiles(GameInfo game)
+        {
+            try
+            {
+                if (File.Exists(RuntimePath(game)))
+                    File.Delete(RuntimePath(game));
+                if (Directory.Exists(ModBuild.CompiledDir(game)))
+                    Directory.Delete(ModBuild.CompiledDir(game), recursive: true);
+                string copy = ModBuild.ToolPath(game);
+                if (File.Exists(copy) && !string.Equals(Path.GetFullPath(typeof(App).Assembly.Location), Path.GetFullPath(copy), StringComparison.OrdinalIgnoreCase))
+                    File.Delete(copy);
+            }
+            catch (Exception ex)
+            {
+                Ui.Warn("Some of this tool's own files could not be removed (" + ex.Message + "). They do nothing without the patch.");
+            }
         }
 
         /// <summary>Backs everything up, offering to leave out the Workshop downloads when space is short.</summary>
@@ -316,16 +464,24 @@ namespace PPGModEnabler
 
             byte[] originalBytes;
             byte[] patched;
+            bool needsRuntime;
             try
             {
                 originalBytes = File.ReadAllBytes(dll);
-                if (AssemblyPatcher.Inspect(originalBytes, game.ManagedDir).State != BuildState.SafeMode)
+                if (!AssemblyPatcher.Inspect(originalBytes, game.ManagedDir).CanPatch)
                     throw new PatchException("the game file changed while this tool was running");
                 patched = AssemblyPatcher.BuildPatched(originalBytes, game.ManagedDir);
+
+                // These go in first: they do nothing until the game file calls them. This also compiles the loader
+                // against the patched game code, so a game update it does not fit stops here, with the game untouched.
+                needsRuntime = AssemblyPatcher.Inspect(patched, game.ManagedDir).NeedsRuntime;
+                if (needsRuntime)
+                    InstallSupportFiles(game, patched);
             }
             catch (Exception ex)
             {
                 Ui.Bad("Could not build the patch, so the game was not changed: " + ex.Message);
+                RemoveSupportFiles(game);
                 return false;
             }
 
@@ -348,11 +504,14 @@ namespace PPGModEnabler
                 Ui.Bad("Writing the patch failed: " + ex.Message);
                 RestoreOriginal(game, originalBytes);
                 TryDeleteOwnTemp(temp);
+                RemoveSupportFiles(game);
                 return false;
             }
 
             Ui.Good("Game file patched and checked.");
             Ui.Line("  original saved as " + original);
+            if (needsRuntime)
+                Ui.Line("  added " + RuntimePath(game) + " and " + ModBuild.HomeDir(game));
             return true;
         }
 
@@ -447,7 +606,7 @@ namespace PPGModEnabler
                 return;
             }
 
-            Ui.Line("The safe-mode game no longer loads Workshop mods by itself. To use them, they have to be");
+            Ui.Line("The game no longer loads Workshop C# mods by itself. To use them, they have to be");
             Ui.Line("copied into the Mods folder. The originals stay where they are. Mods that look");
             Ui.Line("suspicious are copied switched off, so they will not run until you switch them on.");
             Ui.Line();
@@ -522,7 +681,7 @@ namespace PPGModEnabler
             int code = 0;
             string original = game.OriginalCopyPath;
             Inspection saved = File.Exists(original) ? AssemblyPatcher.Inspect(original, game.ManagedDir) : null;
-            bool savedIsGood = saved != null && saved.State == BuildState.SafeMode;
+            bool savedIsGood = saved != null && saved.CanPatch;
 
             if (state.State == BuildState.Patched || state.State == BuildState.Unreadable)
             {
@@ -557,7 +716,8 @@ namespace PPGModEnabler
                         }
                         if (File.ReadAllBytes(game.AssemblyPath).SequenceEqual(bytes))
                         {
-                            Ui.Good("The original game file is back. Mods are switched off again (safe mode).");
+                            Ui.Good("The original game file is back. Mods are switched off again.");
+                            RemoveSupportFiles(game);
                         }
                         else
                         {

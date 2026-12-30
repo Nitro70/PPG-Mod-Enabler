@@ -9,6 +9,7 @@ namespace PPGModEnabler
     internal enum BuildState
     {
         SafeMode,     // the Sept 22 2026 build with mods switched off: can be patched
+        Disconnected, // 1.28.81 and alike, where the C# loader is no longer connected: can be patched
         Patched,      // already patched by this tool
         NotSafeMode,  // a build where the mod loader is not stubbed (mods should already work)
         Unsupported,  // anything else: we do not touch it
@@ -20,6 +21,9 @@ namespace PPGModEnabler
         public BuildState State;
         public string Detail;
         public bool KnownFile;   // byte-for-byte a game file this tool was tested on
+        public bool NeedsRuntime; // patched so that it calls PPGModEnabler.Runtime.dll
+
+        public bool CanPatch => State == BuildState.SafeMode || State == BuildState.Disconnected;
     }
 
     internal sealed class PatchException : Exception
@@ -28,18 +32,19 @@ namespace PPGModEnabler
     }
 
     /// <summary>
-    /// Re-enables the mod loader in Assembly-CSharp.dll. The safe-mode build did not remove the mod
-    /// system, it replaced four small pieces with stubs:
+    /// Re-enables the mod loader in Assembly-CSharp.dll. Newer builds (1.28.81) are handled by HookPlan; this
+    /// file has the shared parts and the plan for the September 2026 safe-mode build. That build did not remove the
+    /// mod system, it replaced four small pieces with stubs:
     ///   1. ModLoader.Compile            returned "Safe mode is enabled" instead of compiling
     ///   2. ModLoader.LoadModAt          marked every mod as broken with that same message
     ///   3. ModificationManager.Invoke   returned false instead of calling the mod's Main/OnLoad/OnUnload
     ///   4. ModEntryBehaviour.UpdateUi   printed "Safe mode is enabled. Mods cannot load." in the mod list
     /// Everything else (the Roslyn compiler, its suspicious-code scan, assembly loading, ModAPI) is intact.
-    /// Every edit stays inside Assembly-CSharp.dll, so restoring that one file undoes the patch.
+    /// Every edit to a game file stays inside Assembly-CSharp.dll, so restoring that one file undoes the patch.
     /// </summary>
-    internal static class AssemblyPatcher
+    internal static partial class AssemblyPatcher
     {
-        public const string PatchVersion = "1.0.0";
+        public const string PatchVersion = "2.0.0";
         public const string MarkerTypeName = "PPGModEnablerPatch";
         private const string SafeModeText = "Safe mode is enabled";
         private const string SafeModeUiText = "Safe mode is enabled. Mods cannot load.";
@@ -47,9 +52,10 @@ namespace PPGModEnabler
 
         // SHA-256 of the unpatched Assembly-CSharp.dll of every build this tool was tested on.
         // Steam delivers identical files to everyone on the same build.
-        private static readonly string[] KnownSafeModeFiles =
+        private static readonly string[] KnownFiles =
         {
             "83597029aadc84f24324858afb64997a6b29e0e402fea206eaa38101bd6bc395", // build 25467926, 22 Sept 2026
+            "d27c34ae29805cd1ebc4419f8c6ba3621357c7ba38ff16706fb6e85674dd1d97", // build 27681857, version 1.28.81
         };
 
         public static Inspection Inspect(string dllPath, string managedDir)
@@ -78,7 +84,7 @@ namespace PPGModEnabler
             {
                 return new Inspection { State = BuildState.Unreadable, Detail = "the game file is damaged or not a game file (" + ex.Message + ")" };
             }
-            result.KnownFile = KnownSafeModeFiles.Contains(SafeCopy.HashHex(bytes));
+            result.KnownFile = KnownFiles.Contains(SafeCopy.HashHex(bytes));
             return result;
         }
 
@@ -89,11 +95,10 @@ namespace PPGModEnabler
             using (var loaded = new LoadedModule(original, managedDir))
             {
                 Inspection before = Inspect(loaded.Module);
-                if (before.State != BuildState.SafeMode)
-                    throw new PatchException("the game file is not the safe-mode build (" + before.Detail + ")");
+                if (!before.CanPatch)
+                    throw new PatchException("the game file is not one this tool can patch (" + before.Detail + ")");
 
-                var plan = new Plan(loaded.Module);
-                plan.Apply();
+                PlanFor(loaded.Module, before.State).Apply();
                 AddMarker(loaded.Module);
 
                 using (var stream = new MemoryStream())
@@ -113,13 +118,27 @@ namespace PPGModEnabler
             return patched;
         }
 
+        private interface IPlan
+        {
+            void Apply();
+        }
+
+        /// <summary>Finds every piece the patch needs, without changing anything. Throws PatchException if one is missing.</summary>
+        private static IPlan PlanFor(ModuleDefinition module, BuildState state) =>
+            state == BuildState.Disconnected ? (IPlan)new HookPlan(module) : new Plan(module);
+
         private static Inspection Inspect(ModuleDefinition module)
         {
             TypeDefinition marker = module.GetType(MarkerTypeName);
             if (marker != null)
             {
                 string version = marker.Fields.FirstOrDefault(f => f.Name == "Version")?.Constant as string;
-                return new Inspection { State = BuildState.Patched, Detail = "patched by PPG Mod Enabler " + (version ?? "(unknown version)") };
+                return new Inspection
+                {
+                    State = BuildState.Patched,
+                    Detail = "patched by PPG Mod Enabler " + (version ?? "(unknown version)"),
+                    NeedsRuntime = module.AssemblyReferences.Any(r => r.Name == ModCompiler.RuntimeName),
+                };
             }
 
             TypeDefinition loader = module.GetType("ModLoader");
@@ -136,20 +155,29 @@ namespace PPGModEnabler
                 && invoke.Body.Instructions[0].OpCode == OpCodes.Ldc_I4_0
                 && invoke.Body.Instructions[1].OpCode == OpCodes.Ret;
 
+            bool newRegistry = module.GetType("ModLoaderRegistry") != null;
+
+            if (!compileStub && !loadStub && invokeStub && newRegistry)
+                return Checked(module, BuildState.Disconnected, "the C# mod loader is disconnected, mods are switched off");
             if (!compileStub && !loadStub && !invokeStub)
                 return new Inspection { State = BuildState.NotSafeMode, Detail = "mods are not switched off in this game version" };
             if (!(compileStub && loadStub && invokeStub))
                 return new Inspection { State = BuildState.Unsupported, Detail = "this game version is only partly in safe mode, which this tool does not know" };
 
+            return Checked(module, BuildState.SafeMode, "safe-mode build, mods are switched off");
+        }
+
+        private static Inspection Checked(ModuleDefinition module, BuildState state, string detail)
+        {
             try
             {
-                new Plan(module); // finds every piece the patch needs, without changing anything
+                PlanFor(module, state);
             }
             catch (PatchException ex)
             {
-                return new Inspection { State = BuildState.Unsupported, Detail = "safe-mode build, but different code than expected: " + ex.Message };
+                return new Inspection { State = BuildState.Unsupported, Detail = "mods are switched off, but the code is different than expected: " + ex.Message };
             }
-            return new Inspection { State = BuildState.SafeMode, Detail = "safe-mode build, mods are switched off" };
+            return new Inspection { State = state, Detail = detail };
         }
 
         private static bool HasString(MethodDefinition method, string text)
@@ -194,8 +222,44 @@ namespace PPGModEnabler
             }
         }
 
+        // ---- lookups shared by both plans ----
+
+        private static TypeDefinition FindType(ModuleDefinition m, string name)
+        {
+            TypeDefinition t = m.GetType(name);
+            Expect(t != null, "type " + name + " exists");
+            return t;
+        }
+
+        private static MethodDefinition Method(TypeDefinition type, string name, int parameters)
+        {
+            MethodDefinition[] found = type.Methods.Where(x => x.Name == name && x.Parameters.Count == parameters && x.HasBody).ToArray();
+            Expect(found.Length == 1, type.Name + "." + name + " exists exactly once");
+            return found[0];
+        }
+
+        private static FieldDefinition Field(TypeDefinition type, string name)
+        {
+            FieldDefinition f = type.Fields.FirstOrDefault(x => x.Name == name);
+            Expect(f != null, type.Name + "." + name + " exists");
+            return f;
+        }
+
+        private static bool Same(TypeReference a, TypeReference b) =>
+            a != null && b != null && a.FullName == b.FullName;
+
+        private static bool IsCallTo(Instruction i, string declaringType, string name) =>
+            (i.OpCode == OpCodes.Call || i.OpCode == OpCodes.Callvirt) && i.Operand is MethodReference r
+            && r.Name == name && r.DeclaringType.FullName == declaringType;
+
+        private static void Expect(bool condition, string what)
+        {
+            if (!condition)
+                throw new PatchException("expected: " + what);
+        }
+
         /// <summary>Finds every method, field and instruction the patch touches. Throws if any is missing.</summary>
-        private sealed class Plan
+        private sealed class Plan : IPlan
         {
             private readonly ModuleDefinition m;
 
@@ -228,12 +292,12 @@ namespace PPGModEnabler
             public Plan(ModuleDefinition module)
             {
                 m = module;
-                TypeDefinition loader = FindType("ModLoader");
-                TypeDefinition manager = FindType("ModificationManager");
-                TypeDefinition meta = FindType("ModMetaData");
-                TypeDefinition result = FindType("ModCompilationResult");
-                modScript = FindType("ModScript");
-                entryBehaviour = FindType("ModEntryBehaviour");
+                TypeDefinition loader = FindType(m, "ModLoader");
+                TypeDefinition manager = FindType(m, "ModificationManager");
+                TypeDefinition meta = FindType(m, "ModMetaData");
+                TypeDefinition result = FindType(m, "ModCompilationResult");
+                modScript = FindType(m, "ModScript");
+                entryBehaviour = FindType(m, "ModEntryBehaviour");
 
                 compile = Method(loader, "Compile", 1);
                 tryCompile = Method(loader, "TryCompileMod", 2);
@@ -248,7 +312,7 @@ namespace PPGModEnabler
                 Expect(Same(invoke.Parameters[0].ParameterType, m.TypeSystem.String) && Same(invoke.Parameters[1].ParameterType, meta)
                     && Same(invoke.ReturnType, m.TypeSystem.Boolean), "ModificationManager.Invoke(string, ModMetaData) returns bool");
 
-                TypeDefinition modApi = FindType("ModAPI");
+                TypeDefinition modApi = FindType(m, "ModAPI");
                 apiMetaDataIsValid = Field(modApi, "metaDataIsValid");
                 Expect(apiMetaDataIsValid.IsStatic && Same(apiMetaDataIsValid.FieldType, m.TypeSystem.Boolean), "ModAPI.metaDataIsValid is a static bool");
                 apiSetMetadata = modApi.Properties.FirstOrDefault(p => p.Name == "Metadata")?.SetMethod;
@@ -663,27 +727,6 @@ namespace PPGModEnabler
 
             // ---- lookups ----
 
-            private TypeDefinition FindType(string name)
-            {
-                TypeDefinition t = m.GetType(name);
-                Expect(t != null, "type " + name + " exists");
-                return t;
-            }
-
-            private static MethodDefinition Method(TypeDefinition type, string name, int parameters)
-            {
-                MethodDefinition[] found = type.Methods.Where(x => x.Name == name && x.Parameters.Count == parameters && x.HasBody).ToArray();
-                Expect(found.Length == 1, type.Name + "." + name + " exists exactly once");
-                return found[0];
-            }
-
-            private static FieldDefinition Field(TypeDefinition type, string name)
-            {
-                FieldDefinition f = type.Fields.FirstOrDefault(x => x.Name == name);
-                Expect(f != null, type.Name + "." + name + " exists");
-                return f;
-            }
-
             private MethodReference ExistingCall(string fullName)
             {
                 MethodReference found = m.GetTypes().SelectMany(t => t.Methods).Where(x => x.HasBody)
@@ -721,18 +764,11 @@ namespace PPGModEnabler
                 return result;
             }
 
-            private static bool Same(TypeReference a, TypeReference b) =>
-                a != null && b != null && a.FullName == b.FullName;
-
             private static bool IsStore(Instruction i, FieldDefinition field) =>
                 i.OpCode == OpCodes.Stfld && i.Operand is FieldReference f && f.Resolve() == field;
 
             private static bool IsLoad(Instruction i, FieldDefinition field) =>
                 i.OpCode == OpCodes.Ldfld && i.Operand is FieldReference f && f.Resolve() == field;
-
-            private static bool IsCallTo(Instruction i, string declaringType, string name) =>
-                (i.OpCode == OpCodes.Call || i.OpCode == OpCodes.Callvirt) && i.Operand is MethodReference r
-                && r.Name == name && r.DeclaringType.FullName == declaringType;
 
             private static MethodBody Reset(MethodDefinition method)
             {
@@ -754,12 +790,6 @@ namespace PPGModEnabler
 
             private MethodReference Concat(int parts) =>
                 Import(typeof(string).GetMethod("Concat", Enumerable.Repeat(typeof(string), parts).ToArray()));
-
-            private static void Expect(bool condition, string what)
-            {
-                if (!condition)
-                    throw new PatchException("expected: " + what);
-            }
         }
     }
 }
